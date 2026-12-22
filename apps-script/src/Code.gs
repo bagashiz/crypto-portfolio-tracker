@@ -239,13 +239,64 @@ function getJupBalances() {
 /* Jupiter Prices                                                             */
 /* -------------------------------------------------------------------------- */
 
-function getJupPrices(mints) {
+function jupCacheKey(mint) {
+  return "JUP_PRICE_" + mint;
+}
+
+/**
+ * Pick the USD price to use for one price/v3 response entry, preferring the off-chain
+ * reference price (`stockData.price`) over the raw on-chain swap price (`usdPrice`) — a
+ * tokenized-stock mint can have a thin pool, so its last swap price can drift far from the
+ * real share price. Generic: `stockData` can appear on ANY mint (not just a hardcoded
+ * "stock" one) and can be absent from one that happens to be a stock token too (a
+ * degenerate/empty object, or Jupiter not having classified it yet) — always fall through
+ * rather than assume its shape. Returns null, never 0, when neither field is a usable
+ * positive number.
+ *
+ * NOTE: this reference price is the underlying real-world asset's market price — it hides
+ * any premium/discount the token itself trades at, and (separately from the Scaled UI
+ * Amount multiplier applied to quantity, see getJupMarketData) ignores any shares-per-token
+ * ratio a particular wrapper might use.
+ */
+function pickJupPrice(entry) {
+  const stockPrice = Number(entry?.stockData?.price);
+  if (Number.isFinite(stockPrice) && stockPrice > 0) return stockPrice;
+
+  const onchainPrice = Number(entry?.usdPrice);
+  if (Number.isFinite(onchainPrice) && onchainPrice > 0) return onchainPrice;
+
+  return null;
+}
+
+/**
+ * Batched price/v3 lookup for one or more mints, with per-mint caching + stale fallback
+ * (same cache/stale-on-failure shape as withCachedFetch, hand-rolled here because one HTTP
+ * call serves many mints' cache entries at once, which withCachedFetch's single-key wrapper
+ * can't express).
+ *
+ * Returns, per mint: `{ price: number|null, multiplier: number }`.
+ *  - `price`: see pickJupPrice. Falls back to the mint's last good cached price
+ *    (`STALE_JUP_PRICE_<mint>`) when the live response doesn't have one; `null` only when
+ *    there's no stale copy either. A price is NEVER cached or returned as 0.
+ *  - `multiplier`: the mint's Token-2022 Scaled UI Amount multiplier
+ *    (`scaledUiConfig.multiplier`) — raw SPL balances for such a mint are NOT already scaled
+ *    by this (confirmed against a live wallet holding a scaled-UI mint: ultra/v1/balances'
+ *    `uiAmount` matched the plain decimal conversion, not the multiplier-applied one), so a
+ *    caller must multiply it in themselves. Defaults to 1 for an ordinary (non-scaled) mint,
+ *    or when it genuinely can't be determined (Jupiter unreachable AND no stale data) —
+ *    failing open to "unscaled" is the safe default since that's correct for the
+ *    overwhelming majority of mints, including the cash row's USDC.
+ *
+ * No hardcoded mint list: which mints carry stockData/scaledUiConfig is read fresh from
+ * Jupiter every time, not special-cased by symbol, so swapping which stock token is held
+ * needs no code change here.
+ */
+function getJupMarketData(mints) {
   const result = {};
   const missing = [];
 
   for (const mint of mints) {
-    const key = "JUP_PRICE_" + mint;
-    const cached = cacheGet(key);
+    const cached = cacheGet(jupCacheKey(mint));
 
     if (cached !== null) {
       result[mint] = cached;
@@ -254,7 +305,13 @@ function getJupPrices(mints) {
     }
   }
 
-  if (missing.length > 0) {
+  if (missing.length === 0) {
+    return result;
+  }
+
+  let body = null;
+
+  try {
     const apiKey = getScriptProp("JUP_API_KEY");
 
     const res = UrlFetchApp.fetch(`${JUP_PRICE_URL}?ids=${missing.join(",")}`, {
@@ -266,13 +323,26 @@ function getJupPrices(mints) {
       throw new Error(res.getContentText());
     }
 
-    const body = JSON.parse(res.getContentText());
+    body = JSON.parse(res.getContentText());
+  } catch (_) {
+    body = null; // fall through to per-mint stale below
+  }
 
-    for (const mint of missing) {
-      const price = Number(body[mint]?.usdPrice || 0);
-      cachePut("JUP_PRICE_" + mint, price);
-      result[mint] = price;
+  for (const mint of missing) {
+    const entry = body ? body[mint] : null;
+    const price = pickJupPrice(entry);
+    const multiplier = Number(entry?.scaledUiConfig?.multiplier) || 1;
+
+    if (price !== null) {
+      const data = { price, multiplier };
+      cachePut(jupCacheKey(mint), data);
+      stalePut(jupCacheKey(mint), data);
+      result[mint] = data;
+      continue;
     }
+
+    const stale = staleGet(jupCacheKey(mint));
+    result[mint] = stale || { price: null, multiplier };
   }
 
   return result;
@@ -305,17 +375,31 @@ function HL_BALANCE(ticker) {
  */
 function JUP_PRICE(mint) {
   mint = normalizeMint(mint);
-  const prices = getJupPrices([mint]);
-  return Number(prices[mint] || 0);
+  const data = getJupMarketData([mint])[mint];
+
+  if (data.price === null) {
+    throw new Error(`No usable Jupiter price for mint ${mint}: no stockData.price, no usdPrice, and no stale fallback.`);
+  }
+
+  return data.price;
 }
 
 /**
  * =JUP_BALANCE("mint")
+ *
+ * Scales the raw ultra/v1/balances uiAmount by the mint's Scaled UI Amount multiplier (see
+ * getJupMarketData) — skipped entirely for a zero balance, so an unheld/unpriceable mint
+ * never blocks on a price lookup it doesn't need.
  */
 function JUP_BALANCE(mint) {
   mint = normalizeMint(mint);
   const balances = getJupBalances();
-  return Number(balances[mint]?.uiAmount || 0);
+  const rawUi = Number(balances[mint]?.uiAmount || 0);
+
+  if (rawUi === 0) return 0;
+
+  const multiplier = getJupMarketData([mint])[mint].multiplier;
+  return rawUi * multiplier;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -343,8 +427,15 @@ function HL_BALANCES(range) {
  */
 function JUP_PRICES(range) {
   const mints = range.map(r => normalizeMint(r[0]));
-  const prices = getJupPrices(mints);
-  return mints.map(mint => [Number(prices[mint] || 0)]);
+  const data = getJupMarketData(mints);
+
+  return mints.map(mint => {
+    if (data[mint].price === null) {
+      throw new Error(`No usable Jupiter price for mint ${mint}: no stockData.price, no usdPrice, and no stale fallback.`);
+    }
+
+    return [data[mint].price];
+  });
 }
 
 /**
@@ -352,9 +443,16 @@ function JUP_PRICES(range) {
  */
 function JUP_BALANCES(range) {
   const balances = getJupBalances();
-  return range.map(row => {
-    const mint = normalizeMint(row[0]);
-    return [Number(balances[mint]?.uiAmount || 0)];
+  const mints = range.map(row => normalizeMint(row[0]));
+  const rawUis = mints.map(mint => Number(balances[mint]?.uiAmount || 0));
+
+  const needMultiplier = mints.filter((mint, i) => rawUis[i] !== 0);
+  const data = needMultiplier.length > 0 ? getJupMarketData(needMultiplier) : {};
+
+  return mints.map((mint, i) => {
+    const rawUi = rawUis[i];
+    if (rawUi === 0) return [0];
+    return [rawUi * data[mint].multiplier];
   });
 }
 
